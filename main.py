@@ -4,12 +4,20 @@ from datetime import datetime, timedelta
 
 from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
+from pydantic import ValidationError
 from sqlalchemy import func
 from sqlalchemy.orm import Session, joinedload
 
+from advisories import ADVISORIES
+from algo import cosine_similarity, merge_sorted
 from db import get_db
+from llm_client import extract_trip_query
+from mock_llm import mock_embed
 from models import Booking, Ledger, Route, Trip, User
 from schemas import (
+    AISearchRequest,
+    AISearchResponse,
+    AdvisoryMatch,
     BookingCreate,
     BookingOut,
     BookingPage,
@@ -19,6 +27,7 @@ from schemas import (
     OperatorSummary,
     RegisterRequest,
     ReleaseHoldsResponse,
+    TimetableEntry,
     TokenResponse,
     TripOut,
     TripPage,
@@ -387,3 +396,71 @@ def release_stale_holds(
         booking.status = "cancelled"
     db.commit()
     return ReleaseHoldsResponse(released=len(booking_ids), booking_ids=booking_ids)
+
+
+@app.get("/routes/{route_id}/timetable", response_model=list[TimetableEntry])
+def route_timetable(
+    route_id: int,
+    operator_a: str = Query(...),
+    operator_b: str = Query(...),
+    db: Session = Depends(get_db),
+):
+    route = db.get(Route, route_id)
+    if route is None:
+        raise HTTPException(status_code=404, detail="Route not found")
+
+    trips = (
+        db.query(Trip)
+        .filter(Trip.route_id == route_id, Trip.departure_at >= DESK_NOW)
+        .order_by(Trip.departure_at.asc())
+        .all()
+    )
+    list_a = [
+        {"trip_id": t.id, "operator": t.operator, "departure_at": t.departure_at}
+        for t in trips
+        if t.operator == operator_a
+    ]
+    list_b = [
+        {"trip_id": t.id, "operator": t.operator, "departure_at": t.departure_at}
+        for t in trips
+        if t.operator == operator_b
+    ]
+    return merge_sorted(list_a, list_b, key=lambda item: item["departure_at"])
+
+
+@app.post("/ai/search", response_model=AISearchResponse)
+def ai_search(body: AISearchRequest, db: Session = Depends(get_db)):
+    try:
+        parsed = extract_trip_query(body.query)
+    except (ValueError, ValidationError) as exc:
+        raise HTTPException(status_code=502, detail=f"Model failed to parse query: {exc}") from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail="Model failed to parse query") from exc
+
+    query = search_trips_query(
+        db,
+        origin=parsed.origin,
+        destination=parsed.destination,
+        bus_type=parsed.bus_type,
+        max_fare=parsed.max_fare_inr,
+    )
+    total = query.count()
+    trips = query.limit(5).all()
+    booked_map = get_booked_seats_map(db, [t.id for t in trips])
+    items = [build_trip_out(t, booked_map.get(t.id, 0)) for t in trips]
+    return AISearchResponse(parsed=parsed, total=total, trips=items)
+
+
+@app.get("/advisories/search", response_model=list[AdvisoryMatch])
+def search_advisories(
+    q: str = Query(..., min_length=3),
+    top_k: int = Query(default=3, ge=1, le=8),
+):
+    q_vec = mock_embed(q)
+    scored = []
+    for adv in ADVISORIES:
+        doc_vec = mock_embed(f"{adv['title']} {adv['text']}")
+        score = round(cosine_similarity(q_vec, doc_vec), 4)
+        scored.append(AdvisoryMatch(id=adv["id"], title=adv["title"], score=score))
+    scored.sort(key=lambda item: (-item.score, item.id))
+    return scored[:top_k]

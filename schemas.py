@@ -99,3 +99,32 @@ class OperatorSummary(BaseModel):
 class ReleaseHoldsResponse(BaseModel):
     released: int
     booking_ids: list[int]
+
+
+class TimetableEntry(BaseModel):
+    trip_id: int
+    operator: str
+    departure_at: str
+
+
+class TripQuery(BaseModel):
+    origin: str | None = None
+    destination: str | None = None
+    max_fare_inr: int | None = None
+    bus_type: str | None = None
+
+
+class AISearchRequest(BaseModel):
+    query: str
+
+
+class AISearchResponse(BaseModel):
+    parsed: TripQuery
+    total: int
+    trips: list[TripOut]
+
+
+class AdvisoryMatch(BaseModel):
+    id: int
+    title: str
+    score: float
