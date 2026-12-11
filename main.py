@@ -9,9 +9,16 @@ from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import func
 from sqlalchemy.orm import Session, joinedload
 
+from advisories import ADVISORIES
+from algo import cosine_similarity, merge_sorted
 from db import get_db
+from llm_client import extract_trip_query
+from mock_llm import mock_embed
 from models import Booking, Ledger, Route, Trip, User
 from schemas import (
+    AdvisorySearchItem,
+    AISearchRequest,
+    AISearchResponse,
     BookingCreateRequest,
     BookingOut,
     BookingPageOut,
@@ -22,6 +29,7 @@ from schemas import (
     OperatorSummaryOut,
     RegisterRequest,
     ReleaseStaleHoldsOut,
+    TimetableItemOut,
     TokenResponse,
     TripOut,
     TripPageOut,
@@ -89,6 +97,31 @@ def _trip_to_out(trip: Trip, booked_seats: int) -> TripOut:
         fare_inr=trip.fare_inr,
         seats_left=trip.total_seats - booked_seats,
     )
+
+
+def _filtered_trips_query(
+    db: Session,
+    origin: str | None = None,
+    destination: str | None = None,
+    bus_type: str | None = None,
+    max_fare: int | None = None,
+):
+    """Build a base SQLAlchemy query for upcoming trips with optional filters."""
+    query = (
+        db.query(Trip)
+        .join(Route, Trip.route_id == Route.id)
+        .options(joinedload(Trip.route))
+        .filter(Trip.departure_at >= DESK_NOW)
+    )
+    if origin is not None:
+        query = query.filter(func.lower(Route.origin) == origin.strip().lower())
+    if destination is not None:
+        query = query.filter(func.lower(Route.destination) == destination.strip().lower())
+    if bus_type is not None:
+        query = query.filter(func.lower(Trip.bus_type) == bus_type.strip().lower())
+    if max_fare is not None:
+        query = query.filter(Trip.fare_inr <= max_fare)
+    return query
 
 
 @app.middleware("http")
@@ -162,21 +195,7 @@ def list_trips(
     limit: int = Query(default=10, ge=1, le=50),
     db: Session = Depends(get_db),
 ):
-    query = (
-        db.query(Trip)
-        .join(Route, Trip.route_id == Route.id)
-        .options(joinedload(Trip.route))
-        .filter(Trip.departure_at >= DESK_NOW)
-    )
-    if origin is not None:
-        query = query.filter(func.lower(Route.origin) == origin.strip().lower())
-    if destination is not None:
-        query = query.filter(func.lower(Route.destination) == destination.strip().lower())
-    if bus_type is not None:
-        query = query.filter(func.lower(Trip.bus_type) == bus_type.strip().lower())
-    if max_fare is not None:
-        query = query.filter(Trip.fare_inr <= max_fare)
-
+    query = _filtered_trips_query(db, origin, destination, bus_type, max_fare)
     total = query.count()
     trips = (
         query.order_by(Trip.id.asc())
@@ -429,3 +448,75 @@ def release_stale_holds(
         booking.status = "cancelled"
     db.commit()
     return ReleaseStaleHoldsOut(released=len(booking_ids), booking_ids=booking_ids)
+
+
+@app.get("/routes/{route_id}/timetable", response_model=list[TimetableItemOut])
+def route_timetable(
+    route_id: int,
+    operator_a: str = Query(...),
+    operator_b: str = Query(...),
+    db: Session = Depends(get_db),
+):
+    route = db.get(Route, route_id)
+    if route is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Route not found")
+
+    trips = (
+        db.query(Trip)
+        .filter(Trip.route_id == route_id, Trip.departure_at >= DESK_NOW)
+        .order_by(Trip.departure_at.asc(), Trip.id.asc())
+        .all()
+    )
+    op_a_lower = operator_a.strip().lower()
+    op_b_lower = operator_b.strip().lower()
+    list_a = [
+        TimetableItemOut(trip_id=t.id, operator=t.operator, departure_at=t.departure_at)
+        for t in trips
+        if t.operator.lower() == op_a_lower
+    ]
+    list_b = [
+        TimetableItemOut(trip_id=t.id, operator=t.operator, departure_at=t.departure_at)
+        for t in trips
+        if t.operator.lower() == op_b_lower
+    ]
+    return merge_sorted(list_a, list_b, key=lambda item: item.departure_at)
+
+
+@app.post("/ai/search", response_model=AISearchResponse)
+def ai_search(body: AISearchRequest, db: Session = Depends(get_db)):
+    try:
+        parsed = extract_trip_query(body.query)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Could not parse trip search request: {exc}",
+        ) from exc
+
+    query = _filtered_trips_query(
+        db,
+        origin=parsed.origin,
+        destination=parsed.destination,
+        bus_type=parsed.bus_type,
+        max_fare=parsed.max_fare_inr,
+    )
+    total = query.count()
+    trips = query.order_by(Trip.id.asc()).limit(5).all()
+    booked_map = _booked_seats_map(db, [t.id for t in trips])
+    items = [_trip_to_out(t, booked_map.get(t.id, 0)) for t in trips]
+    return AISearchResponse(parsed=parsed, total=total, trips=items)
+
+
+@app.get("/advisories/search", response_model=list[AdvisorySearchItem])
+def search_advisories(
+    q: str = Query(..., min_length=3),
+    top_k: int = Query(default=3, ge=1, le=8),
+):
+    query_vec = mock_embed(q)
+    scored: list[AdvisorySearchItem] = []
+    for adv in ADVISORIES:
+        adv_vec = mock_embed(f"{adv['title']} {adv['text']}")
+        score = round(cosine_similarity(query_vec, adv_vec), 4)
+        scored.append(AdvisorySearchItem(id=adv["id"], title=adv["title"], score=score))
+
+    scored.sort(key=lambda item: (-item.score, item.id))
+    return scored[:top_k]

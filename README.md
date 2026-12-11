@@ -11,9 +11,11 @@ A secured seat-booking desk for intercity bus travel built on a deterministic SQ
 - `models.py` — SQLAlchemy 2.x ORM models (`User`, `Route`, `Trip`, `Booking`, `Ledger`) using `mapped_column`.
 - `load_seed.py` — Repeatable seed loader (`load()`) that drops/recreates tables, hashes passwords with `bcrypt`, and inserts rows in parent-before-child order.
 - `sql/reports.sql` — Operations SQL queries `R1`–`R5`.
-- `schemas.py` — Pydantic v2 request and response schemas (excluding `password_hash` from all outputs).
+- `schemas.py` — Pydantic v2 request and response schemas (excluding `password_hash` from all outputs; includes `TripQuery` for Part C).
 - `security.py` — `bcrypt` password hashing/verification, HS256 JWT helpers, and role dependencies (`get_current_user`, `require_roles`).
-- `main.py` — FastAPI application, timing/logging middleware (`X-Process-Time`), CORS configuration, background notification writer (`notifications.log`), and Part B REST endpoints.
+- `algo.py` — Standard-library algorithms toolkit (`merge_sorted`, `second_highest_fare`, `duplicate_bookings`, `pairs_for_budget_nested`, `pairs_for_budget_hashed`, `cosine_similarity`).
+- `llm_client.py` — Offline `mock_parse_trip_request` wrapper (`extract_trip_query`) with optional `LLM_MODE=gemini` support.
+- `main.py` — FastAPI application, timing/logging middleware (`X-Process-Time`), CORS configuration, background notification writer (`notifications.log`), and Part B + Part C REST endpoints.
 - `requirements.txt` — Pinned Python dependencies.
 - `.env.example` — Committed environment configuration template (`DATABASE_URL`, `JWT_SECRET`, `JWT_EXPIRE_MINUTES`, `LLM_MODE`, `GEMINI_API_KEY`).
 
@@ -222,4 +224,83 @@ OPTIONS /bookings with Origin: http://localhost:5500, Access-Control-Request-Met
 OPTIONS /bookings with Origin: http://evil.test, Access-Control-Request-Method: POST
   -> 400
   -> (no access-control-allow-origin header present)
+```
+
+## Part C — Algorithms Toolkit and Assistant Layer
+
+### C1 — Algorithms Complexity & Measured Pair Counts
+
+| Function | Time Complexity | Measured Work (50 Seeded Trips) | Notes |
+|---|---|---|---|
+| `merge_sorted(a, b, key=...)` | $O(n + m)$ | — | Two-pointer single pass; ties take from `a` first. |
+| `second_highest_fare(fares)` | $O(n)$ | `second_highest_fare(fares) = 1500` | Single pass tracking largest and second-largest distinct values. |
+| `duplicate_bookings(bookings)` | $O(n)$ avg (+ output sort) | `[(6, 15), (15, 48), (18, 47), (20, 43)]` | Single pass counting `(passenger_id, trip_id)` pairs in a dict. |
+| `pairs_for_budget_nested(fares, budget)` | $O(n^2)$ | `1225` comparisons ($50 \times 49 / 2$) | Nested loop over all index pairs `i < j`. |
+| `pairs_for_budget_hashed(fares, budget)` | $O(n)$ avg (+ short result sort) | `50` dictionary lookups | One hash-map lookup per fare for `budget - fare`. |
+
+A Python dictionary lookup is $O(1)$ average time because the key is hashed directly to a table slot rather than scanning earlier elements, so each lookup stays constant-time regardless of how long the fares list grows.
+
+Measured pair results on the 50 seeded trip fares:
+- `budget = 1000`: `[(0, 25), (2, 24), (23, 42), (27, 42)]` (`1225` nested comparisons vs `50` hashed lookups).
+- `budget = 1500`: `[(0, 34), (2, 33), (17, 29), (20, 30), (20, 43), (25, 40), (35, 45), (35, 47), (42, 44), (45, 46), (46, 47)]` (`1225` nested comparisons vs `50` hashed lookups).
+
+### C2 — Combined Timetable (`GET /routes/{route_id}/timetable`)
+
+```text
+GET /routes/1/timetable?operator_a=Coastline+Express&operator_b=Highway+Kings
+  -> 200 [2, 3, 4, 5] (Highway Kings 2026-12-01 18:00:00, Coastline Express 2026-12-02 06:15:00,
+     Highway Kings 2026-12-02 21:45:00, Coastline Express 2026-12-03 10:00:00)
+GET /routes/1/timetable?operator_a=Highway+Kings&operator_b=Coastline+Express
+  -> 200 identical list
+GET /routes/1/timetable?operator_a=Highway+Kings&operator_b=Nobody
+  -> 200 [2, 4]
+GET /routes/999/timetable?operator_a=Highway+Kings&operator_b=Coastline+Express
+  -> 404 {'detail': 'Route not found'}
+GET /routes/1/timetable?operator_a=Highway+Kings
+  -> 422
+```
+
+### C3 — Free-Text Trip Search (`POST /ai/search`, `LLM_MODE=mock`)
+
+```text
+"Pune to Goa under 800"
+  -> 200 parsed={'origin': 'Pune', 'destination': 'Goa', 'max_fare_inr': 800, 'bus_type': None}, total=2, ids=[42, 43]
+"I need an AC sleeper from Mumbai to Goa below INR 1,200"
+  -> 200 parsed={'origin': 'Mumbai', 'destination': 'Goa', 'max_fare_inr': 1200, 'bus_type': 'AC Sleeper'}, total=0, ids=[]
+"non ac bus Hyderabad to Pune"
+  -> 200 parsed={'origin': 'Hyderabad', 'destination': 'Pune', 'max_fare_inr': None, 'bus_type': 'Non-AC Seater'}, total=2, ids=[47, 48]
+"anything leaving Chennai"
+  -> 200 parsed={'origin': 'Chennai', 'destination': None, 'max_fare_inr': None, 'bus_type': None}, total=4, ids=[7, 8, 9, 10]
+"cheap bus to Bengaluru within 600 rupees"
+  -> 200 parsed={'origin': None, 'destination': 'Bengaluru', 'max_fare_inr': 600, 'bus_type': None}, total=3, ids=[8, 9, 10]
+"hello there"
+  -> 502 {'detail': 'Could not parse trip search request: Model returned an empty reply'}
+"Delhi to Jaipur under 500"
+  -> 502 {'detail': 'Could not parse trip search request: Model returned an empty reply'}
+```
+
+### C4 — Cosine Similarity & Policy Search (`GET /advisories/search`)
+
+Unit checks (`math.isclose` with `abs_tol=1e-9`):
+
+```text
+cosine_similarity([1, 0], [1, 0]) = 1.0
+cosine_similarity([1, 0], [0, 1]) = 0.0
+cosine_similarity([0, 0], [1, 1]) = 0.0
+cosine_similarity([1, 2, 3], [2, 4, 6]) = 1.0
+cosine_similarity([1, 1, 0], [1, 0, 1]) = 0.5 (within float tolerance)
+```
+
+Advisory search (`top_k=3`):
+
+```text
+q="refund for cancelling a ticket"
+  -> [(1, 'Cancellation and refund policy', 0.4042), (3, 'Boarding time', 0.3397), (8, 'Delayed departure', 0.2981)]
+q="luggage kg allowance"
+  -> [(2, 'Luggage allowance', 0.6236), (6, 'Rest stops', 0.2722), (3, 'Boarding time', 0.2265)]
+q="pay seat hold within minutes"
+  -> [(5, 'Seat hold timer', 0.6025), (7, 'Child fares', 0.2683), (3, 'Boarding time', 0.2631)]
+q="child ticket"
+  -> [(7, 'Child fares', 0.4243), (3, 'Boarding time', 0.2774), (8, 'Delayed departure', 0.1826)]
+GET /advisories/search?q=ab -> 422
 ```

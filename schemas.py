@@ -104,3 +104,32 @@ class OperatorSummaryOut(BaseModel):
 class ReleaseStaleHoldsOut(BaseModel):
     released: int
     booking_ids: list[int]
+
+
+class TimetableItemOut(BaseModel):
+    trip_id: int
+    operator: str
+    departure_at: str
+
+
+class TripQuery(BaseModel):
+    origin: str | None = None
+    destination: str | None = None
+    max_fare_inr: int | None = None
+    bus_type: str | None = None
+
+
+class AISearchRequest(BaseModel):
+    query: str = Field(min_length=1)
+
+
+class AISearchResponse(BaseModel):
+    parsed: TripQuery
+    total: int
+    trips: list[TripOut]
+
+
+class AdvisorySearchItem(BaseModel):
+    id: int
+    title: str
+    score: float
