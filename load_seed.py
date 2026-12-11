@@ -1,12 +1,15 @@
+"""Repeatable seed loader for SeatDesk."""
 import bcrypt
 from sqlalchemy import text
 
+import models  # noqa: F401 - register ORM models with Base.metadata
 import seed_data
 from db import Base, SessionLocal, engine
 from models import Booking, Ledger, Route, Trip, User
 
 
-def load():
+def load() -> dict[str, int]:
+    """Drop and recreate all tables, then load deterministic seed data."""
     Base.metadata.drop_all(bind=engine)
     Base.metadata.create_all(bind=engine)
 
@@ -14,66 +17,34 @@ def load():
     password_bytes = data["demo_password"].encode("utf-8")
 
     with SessionLocal() as session:
-        for u in data["users"]:
-            pw_hash = bcrypt.hashpw(password_bytes, bcrypt.gensalt()).decode("utf-8")
+        for row in data["users"]:
+            password_hash = bcrypt.hashpw(password_bytes, bcrypt.gensalt()).decode("utf-8")
             session.add(
                 User(
-                    id=u["id"],
-                    email=u["email"],
-                    password_hash=pw_hash,
-                    full_name=u["full_name"],
-                    role=u["role"],
+                    id=row["id"],
+                    email=row["email"],
+                    password_hash=password_hash,
+                    full_name=row["full_name"],
+                    role=row["role"],
                 )
             )
         session.flush()
 
-        for r in data["routes"]:
-            session.add(
-                Route(
-                    id=r["id"],
-                    origin=r["origin"],
-                    destination=r["destination"],
-                    distance_km=r["distance_km"],
-                )
-            )
+        for row in data["routes"]:
+            session.add(Route(**row))
         session.flush()
 
-        for t in data["trips"]:
-            session.add(
-                Trip(
-                    id=t["id"],
-                    route_id=t["route_id"],
-                    operator=t["operator"],
-                    departure_at=t["departure_at"],
-                    bus_type=t["bus_type"],
-                    fare_inr=t["fare_inr"],
-                    total_seats=t["total_seats"],
-                )
-            )
+        for row in data["trips"]:
+            session.add(Trip(**row))
         session.flush()
 
-        for b in data["bookings"]:
-            session.add(
-                Booking(
-                    id=b["id"],
-                    trip_id=b["trip_id"],
-                    passenger_id=b["passenger_id"],
-                    seats=b["seats"],
-                    amount_inr=b["amount_inr"],
-                    status=b["status"],
-                    created_at=b["created_at"],
-                )
-            )
+        for row in data["bookings"]:
+            session.add(Booking(**row))
         session.flush()
 
-        for entry in data["ledger"]:
-            session.add(
-                Ledger(
-                    booking_id=entry["booking_id"],
-                    entry_type=entry["entry_type"],
-                    amount_inr=entry["amount_inr"],
-                )
-            )
+        for row in data["ledger"]:
+            session.add(Ledger(**row))
+
         session.commit()
 
         if engine.dialect.name == "postgresql":

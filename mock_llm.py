@@ -7,7 +7,8 @@ KNOWN_CITIES = ["Bengaluru", "Chennai", "Hyderabad", "Pune", "Mumbai", "Goa"]
 
 
 def mock_parse_trip_request(text):
-    """Return a JSON *string* with keys origin, destination, max_fare_inr, bus_type (null when absent), or "" (an empty reply) when nothing useful can be extracted."""
+    """Return a JSON *string* with keys origin, destination, max_fare_inr, bus_type
+    (null when absent), or "" (an empty reply) when nothing useful can be extracted."""
     lowered = text.lower()
     found = sorted((lowered.find(c.lower()), c) for c in KNOWN_CITIES if c.lower() in lowered)
     cities = [c for _, c in found]
@@ -28,18 +29,16 @@ def mock_parse_trip_request(text):
         bus_type = "AC Sleeper"
     elif re.search(r"\bac\b", lowered):
         bus_type = "AC Seater"
-    if not cities and re.search(r"\bto\b", lowered):  # a route between places we do not serve
+    if not cities and re.search(r"\bto\b", lowered):      # a route between places we do not serve
         return ""
     if origin is None and destination is None and max_fare is None and bus_type is None:
         return ""
-    return json.dumps({"origin": origin, "destination": destination, "max_fare_inr": max_fare, "bus_type": bus_type})
+    return json.dumps({"origin": origin, "destination": destination,
+                       "max_fare_inr": max_fare, "bus_type": bus_type})
 
 
-STOP_WORDS = {
-    "a", "an", "the", "i", "if", "is", "are", "of", "to", "in", "for", "and",
-    "or", "at", "it", "my", "you", "can", "be", "on", "this", "that", "with",
-    "than", "each", "may",
-}
+STOP_WORDS = {"a", "an", "the", "i", "if", "is", "are", "of", "to", "in", "for", "and", "or", "at",
+              "it", "my", "you", "can", "be", "on", "this", "that", "with", "than", "each", "may"}
 
 
 def mock_embed(text, dim=256):

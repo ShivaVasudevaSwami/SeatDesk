@@ -1,7 +1,27 @@
-.env
-*.db
-notifications.log
+# Python
 __pycache__/
+*.py[cod]
+*$py.class
 .venv/
 venv/
+env/
+
+# Environment and secrets
+.env
+.env.*
+*.env
+!.env.example
+*.pem
+*.key
+
+# Database and generated artifacts
+*.db
+*.sqlite
+*.sqlite3
 seed.json
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
