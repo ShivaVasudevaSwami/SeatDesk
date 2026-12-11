@@ -1,0 +1,106 @@
+"""Pydantic request and response schemas for SeatDesk API."""
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+
+class HealthOut(BaseModel):
+    status: str
+
+
+class RegisterRequest(BaseModel):
+    email: str = Field(min_length=1)
+    password: str
+    full_name: str = Field(min_length=1)
+
+    @field_validator("password")
+    @classmethod
+    def validate_password(cls, value: str) -> str:
+        if len(value) < 8:
+            raise ValueError("Password must be at least 8 characters")
+        if len(value.encode("utf-8")) > 72:
+            raise ValueError("Password must not exceed 72 bytes")
+        return value
+
+
+class LoginRequest(BaseModel):
+    email: str = Field(min_length=1)
+    password: str
+
+
+class TokenResponse(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+
+
+class UserOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    email: str
+    full_name: str
+    role: str
+
+
+class TripOut(BaseModel):
+    id: int
+    origin: str
+    destination: str
+    operator: str
+    departure_at: str
+    bus_type: str
+    fare_inr: int
+    seats_left: int
+
+
+class TripPageOut(BaseModel):
+    items: list[TripOut]
+    total: int
+    page: int
+    limit: int
+
+
+class BookingCreateRequest(BaseModel):
+    trip_id: int
+    seats: int = Field(ge=1, le=6)
+
+
+class BookingOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    trip_id: int
+    passenger_id: int
+    seats: int
+    amount_inr: int
+    status: str
+    created_at: str
+
+
+class BookingPageOut(BaseModel):
+    items: list[BookingOut]
+    total: int
+    page: int
+    limit: int
+
+
+class BookingStatusUpdateRequest(BaseModel):
+    status: Literal["boarded", "completed"]
+
+
+class CancelBookingOut(BaseModel):
+    id: int
+    status: str
+    refund_inr: int
+
+
+class OperatorSummaryOut(BaseModel):
+    revenue_inr: int
+    bookings_by_status: dict[str, int]
+    busiest_route: str
+    busiest_route_seats: int
+
+
+class ReleaseStaleHoldsOut(BaseModel):
+    released: int
+    booking_ids: list[int]

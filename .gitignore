@@ -19,6 +19,7 @@ env/
 *.sqlite
 *.sqlite3
 seed.json
+notifications.log
 
 # IDE / OS
 .vscode/

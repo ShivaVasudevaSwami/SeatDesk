@@ -1,8 +1,8 @@
 # SeatDesk
 
-A secured seat-booking desk for intercity bus travel built as a four-part system (database inventory & SQL reports, secured REST API, algorithms & offline assistant layer, and plain HTML/CSS/JS client). All data is synthetic and generated deterministically by `seed_data.py` against a fixed desk clock (`DESK_NOW = "2026-12-01 09:00:00"`). All monetary values are in Indian Rupees (INR).
+A secured seat-booking desk for intercity bus travel built on a deterministic SQLite/SQLAlchemy inventory database (`DESK_NOW = "2026-12-01 09:00:00"`) and a FastAPI REST API with role-based JWT authentication. All data is synthetic and generated deterministically by `seed_data.py`. All monetary values are in Indian Rupees (INR).
 
-## Repository Contents (Part A)
+## Repository Contents
 
 - `seed_data.py` — Supplied deterministic seed generator (`DESK_NOW`, `DEMO_PASSWORD`, `build()`).
 - `mock_llm.py` — Supplied offline stand-ins (`mock_parse_trip_request`, `mock_embed`).
@@ -11,8 +11,11 @@ A secured seat-booking desk for intercity bus travel built as a four-part system
 - `models.py` — SQLAlchemy 2.x ORM models (`User`, `Route`, `Trip`, `Booking`, `Ledger`) using `mapped_column`.
 - `load_seed.py` — Repeatable seed loader (`load()`) that drops/recreates tables, hashes passwords with `bcrypt`, and inserts rows in parent-before-child order.
 - `sql/reports.sql` — Operations SQL queries `R1`–`R5`.
+- `schemas.py` — Pydantic v2 request and response schemas (excluding `password_hash` from all outputs).
+- `security.py` — `bcrypt` password hashing/verification, HS256 JWT helpers, and role dependencies (`get_current_user`, `require_roles`).
+- `main.py` — FastAPI application, timing/logging middleware (`X-Process-Time`), CORS configuration, background notification writer (`notifications.log`), and Part B REST endpoints.
 - `requirements.txt` — Pinned Python dependencies.
-- `.env.example` — Environment configuration template (`DATABASE_URL`, `JWT_SECRET`, `JWT_EXPIRE_MINUTES`).
+- `.env.example` — Committed environment configuration template (`DATABASE_URL`, `JWT_SECRET`, `JWT_EXPIRE_MINUTES`, `LLM_MODE`, `GEMINI_API_KEY`).
 
 ## Run
 
@@ -26,6 +29,15 @@ python -m venv .venv
 # source .venv/bin/activate
 
 pip install -r requirements.txt
+```
+
+Create `.env` from `.env.example` (never commit `.env`):
+
+```bash
+# Windows PowerShell:
+Copy-Item .env.example .env
+# macOS/Linux:
+# cp .env.example .env
 ```
 
 Verify the deterministic seed generator (optional; writes `seed.json`):
@@ -59,6 +71,14 @@ Run the Part A SQL reports (`sql/reports.sql`) against `seatdesk.db`:
 ```bash
 python -c "import sqlite3; conn=sqlite3.connect('seatdesk.db'); blocks=[b.strip() for b in open('sql/reports.sql').read().split(';') if b.strip()]; [print(f'=== R{i} ===\n' + ' | '.join([d[0] for d in c.description]) + '\n' + '\n'.join(' | '.join(str(x) for x in r) for r in c.fetchall())) for i, b in enumerate(blocks, 1) for c in [conn.execute(b)]]"
 ```
+
+Start the Part B API server:
+
+```bash
+uvicorn main:app --port 8000
+```
+
+Interactive OpenAPI documentation is available at `http://localhost:8000/docs`.
 
 ## Part A — SQL Reports (R1–R5)
 
@@ -125,3 +145,81 @@ refund | 12 | 12965
 ### R3 Interpretation
 
 An `INNER JOIN` between `trips` and `bookings` would return **46** of the 50 trips—only those that have at least one booking, silently dropping the 4 unbooked trips (13, 17, 20, and 50). Using `COUNT(*)` instead of `COUNT(b.id)` in `R3` would report **1** for each of those four empty trips, because `LEFT JOIN` still emits one joined row per unbooked trip with `NULL`s in all `bookings` columns, and `COUNT(*)` counts rows (including `NULL`-padded rows) whereas `COUNT(b.id)` only counts non-`NULL` booking IDs.
+
+## Part B — Secured Booking API Verification
+
+### Walkthrough (`W01`–`W28`)
+
+Executed sequentially against a freshly seeded database (`python load_seed.py`):
+
+```text
+W01: GET /health -> 200 {'status': 'ok'}
+W02: POST /auth/login (aarav@mail.test, wrong password) -> 401 {'detail': 'Wrong email or password'}
+     POST /auth/login (unknown email / >72-byte password) -> 401 {'detail': 'Wrong email or password'}
+W03: GET /auth/me (aarav) -> 200 {'id': 5, 'email': 'aarav@mail.test', 'full_name': 'Aarav Rao', 'role': 'passenger'} (no password_hash)
+W04: GET /auth/me (no token) -> 401 {'detail': 'Not authenticated'}
+W05: POST /auth/register (new.user@mail.test) -> 201 {'token_type': 'bearer', 'access_token': '<redacted>'}
+W06: POST /auth/register (new.user@mail.test again) -> 400 {'detail': 'Email already registered'}
+W07: POST /auth/register (password "short") -> 422; (>72 bytes) -> 422
+W08: GET /trips -> 200 total=40, page=1, limit=10, ids=[2, 3, 4, 5, 7, 8, 9, 10, 12, 13], X-Process-Time=0.009702,
+     first item={'id': 2, 'origin': 'Bengaluru', 'destination': 'Chennai', 'operator': 'Highway Kings', 'departure_at': '2026-12-01 18:00:00', 'bus_type': 'AC Sleeper', 'fare_inr': 920, 'seats_left': 26}
+W09: GET /trips?origin=Pune&destination=Goa -> 200 total=4, ids=[42, 43, 44, 45]
+W10: GET /trips?max_fare=600 -> 200 total=12, ids=[5, 8, 9, 10, 22, 23, 24, 25, 27, 28]
+W11: GET /trips?origin=pune&destination=goa&max_fare=800 -> 200 total=2, ids=[42, 43]
+W12: GET /trips?page=2&limit=15 -> 200 total=40, page=2, limit=15, ids=[20, 22, 23, 24, 25, 27, 28, 29, 30, 32, 33, 34, 35, 37, 38]
+W13: GET /trips?max_fare=0 -> 422; GET /trips?limit=51 -> 422
+W14: GET /trips/22 -> 200 {'id': 22, 'origin': 'Pune', 'destination': 'Mumbai', 'operator': 'Highway Kings', 'departure_at': '2026-12-01 18:00:00', 'bus_type': 'AC Seater', 'fare_inr': 280, 'seats_left': 35};
+     GET /trips/999 -> 404 {'detail': 'Trip not found'}
+W15: GET /operator/summary (aarav) -> 403 {'detail': 'Insufficient permissions'}
+W16: GET /operator/summary (ops.manager) -> 200 {'revenue_inr': 182705, 'bookings_by_status': {'cancelled': 18, 'completed': 16, 'confirmed': 62, 'held': 14}, 'busiest_route': 'Goa to Mumbai', 'busiest_route_seats': 38}
+W17: POST /operator/release-stale-holds (ops.manager) -> 200 {'released': 12, 'booking_ids': [8, 11, 14, 25, 28, 58, 63, 78, 104, 105, 106, 107]};
+     POST /operator/release-stale-holds (second call) -> 200 {'released': 0, 'booking_ids': []}
+W18: GET /operator/summary (ops.manager) -> 200 {'revenue_inr': 182705, 'bookings_by_status': {'cancelled': 30, 'completed': 16, 'confirmed': 62, 'held': 2}, 'busiest_route': 'Goa to Mumbai', 'busiest_route_seats': 34}
+W19: POST /bookings {"trip_id": 22, "seats": 3} (aarav) -> 201 {'id': 111, 'trip_id': 22, 'passenger_id': 5, 'seats': 3, 'amount_inr': 840, 'status': 'held', 'created_at': '2026-12-01 09:00:00'};
+     notifications.log appended: booking 111: trip=22 passenger=5 seats=3 amount_inr=840 status=held;
+     GET /trips/22 -> seats_left=32
+W20: POST /bookings invalid cases (seats 0, seats 7, trip 999, trip 1 departed, ops.manager, no token) -> [422, 422, 404, 400, 403, 401]
+W21: POST /bookings {"trip_id": 15, "seats": 6} (aarav) x4 -> 201 ids [112, 113, 114, 115] (amount_inr 8940 each);
+     GET /trips/15 -> seats_left=0;
+     POST /bookings {"trip_id": 15, "seats": 1} (aarav) -> 400 {'detail': 'Not enough seats available: 0 seats are left'}
+W22: POST /bookings/111/pay (diya) -> 403; (aarav) -> 200 status='confirmed'; (aarav again) -> 400
+W23: GET /operator/summary (ops.manager) -> 200 {'revenue_inr': 183545, 'bookings_by_status': {'cancelled': 30, 'completed': 16, 'confirmed': 63, 'held': 6}, 'busiest_route': 'Bengaluru to Hyderabad', 'busiest_route_seats': 47}
+W24: PATCH /bookings/111/status (aarav {"status":"boarded"}, cond {"status":"completed"}, cond {"status":"held"}, cond {"status":"boarded"}, cond {"status":"boarded"}, cond {"status":"completed"}, aarav cancel) -> [403, 400, 422, 200, 400, 200, 400]
+W25: POST /bookings/3/cancel (dev) -> 200 {'id': 3, 'status': 'cancelled', 'refund_inr': 740};
+     POST /bookings/18/cancel (ishaan) -> 200 {'id': 18, 'status': 'cancelled', 'refund_inr': 2034};
+     POST /bookings/1/cancel (rohan) -> 200 {'id': 1, 'status': 'cancelled', 'refund_inr': 0};
+     POST /bookings/1/cancel (rohan again) -> 400;
+     POST /bookings/6/cancel (kabir) -> 200 {'id': 6, 'status': 'cancelled', 'refund_inr': 0};
+     POST /bookings/2/cancel (rohan) -> 403
+W26: GET /bookings?status=held (ops.manager) -> 200 total=5, ids=[38, 112, 113, 114, 115]
+W27: GET /bookings (aarav) -> 200 total=15, ids=[22, 27, 28, 35, 41, 62, 72, 82, 91, 106];
+     GET /bookings (conductor.one) -> 403;
+     GET /bookings (ops.manager) -> 200 total=115
+W28: GET /operator/summary (ops.manager) -> 200 {'revenue_inr': 180771, 'bookings_by_status': {'cancelled': 34, 'completed': 17, 'confirmed': 59, 'held': 5}, 'busiest_route': 'Bengaluru to Hyderabad', 'busiest_route_seats': 45}
+Ledger after W28: 105 rows total, 14 refunds.
+```
+
+### Tampered JWT Verification
+
+```text
+GET /auth/me with altered JWT payload (role changed to "operator"):
+  -> 401 {'detail': 'Invalid or expired token'}
+GET /auth/me with altered JWT signature:
+  -> 401 {'detail': 'Invalid or expired token'}
+```
+
+### Live Server & CORS Preflight Evidence (`uvicorn main:app --port 8000`)
+
+```text
+GET /health -> 200 {'status': 'ok'}, header X-Process-Time: 0.000568
+GET /docs   -> 200 (Swagger UI served)
+
+OPTIONS /bookings with Origin: http://localhost:5500, Access-Control-Request-Method: POST
+  -> 200
+  -> access-control-allow-origin: http://localhost:5500
+  -> access-control-allow-methods: DELETE, GET, HEAD, OPTIONS, PATCH, POST, PUT, QUERY
+
+OPTIONS /bookings with Origin: http://evil.test, Access-Control-Request-Method: POST
+  -> 400
+  -> (no access-control-allow-origin header present)
+```
